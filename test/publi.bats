@@ -91,6 +91,11 @@ version() {
   jq -r .version package.json
 }
 
+set_version() {
+  sed -i.bak "s/\"version\": \"[^\"]*\"/\"version\": \"$1\"/" package.json && rm package.json.bak
+  git commit -q -am "set $1"
+}
+
 @test "shows the proposed commit and version bump before asking" {
   publish '\e'
   [[ $output == *"commit: feat(auth.ts): add authentication with JWT"* ]]
@@ -194,6 +199,27 @@ version() {
   [ "$(git log -1 --format=%s)" = "chore: bump to 0.1.1" ]
 }
 
+@test "--bump picks the proposed level, which --yes publishes" {
+  run bash -c "'$SCRIPT' --yes --bump patch </dev/null"
+  [ "$status" -eq 0 ]
+  [[ $output == *"version: 0.1.0 => 0.1.1"* ]]
+  [ "$(git log -1 --format=%s)" = "chore: bump to 0.1.1" ]
+}
+
+@test "--bump=major proposes a major bump that keys can still change" {
+  publish 'p\n' --bump=major
+  [ "$status" -eq 0 ]
+  [[ $output == *"version: 0.1.0 => 1.0.0"* ]]
+  [ "$(version)" = 0.1.1 ]
+}
+
+@test "rejects an unsupported bump before calling the provider" {
+  publish '\n' --bump huge
+  [ "$status" -eq 1 ]
+  [[ $output == *"unsupported bump: huge"* ]]
+  [ ! -e "$BATS_TEST_TMPDIR/claude-stdin" ]
+}
+
 @test "escape cancels without committing and leaves changes unstaged" {
   publish '\e'
   [ "$status" -eq 1 ]
@@ -206,6 +232,14 @@ version() {
   run bash -c "'$SCRIPT' </dev/null"
   [ "$status" -eq 1 ]
   [ "$(git log --format=%s)" = initial ]
+}
+
+@test "--yes publishes the proposal without reading input" {
+  run bash -c "'$SCRIPT' --yes </dev/null"
+  [ "$status" -eq 0 ]
+  [[ $output == *"commit: feat(auth.ts): add authentication with JWT"* ]]
+  [[ $output != *"enter to approve"* ]]
+  [ "$(remote_log)" = "$(printf '%s\n' 'chore: bump to 0.2.0' 'feat(auth.ts): add authentication with JWT' initial)" ]
 }
 
 @test "only staged changes are committed when something is staged" {
@@ -281,10 +315,11 @@ version() {
   [ ! -e "$BATS_TEST_TMPDIR/claude-stdin" ]
 }
 
-@test "defaults to claude haiku in safe mode and accepts an explicit claude provider" {
+@test "defaults to claude haiku with low effort in safe mode and accepts an explicit claude provider" {
   publish '\e' --provider claude
   grep -qx -- '--safe-mode' "$BATS_TEST_TMPDIR/claude-args"
   grep -A1 -x -- '--model' "$BATS_TEST_TMPDIR/claude-args" | grep -qx haiku
+  grep -A1 -x -- '--effort' "$BATS_TEST_TMPDIR/claude-args" | grep -qx low
   [ ! -e "$BATS_TEST_TMPDIR/codex-stdin" ]
   [ ! -e "$BATS_TEST_TMPDIR/gemini-stdin" ]
 }
@@ -294,19 +329,20 @@ version() {
   grep -A1 -x -- '--model' "$BATS_TEST_TMPDIR/claude-args" | grep -qx sonnet
 }
 
-@test "codex publishes a structured commit using the CLI default model" {
+@test "codex publishes a structured commit using gpt-6-luna with low reasoning effort" {
   publish '\n' --provider codex
   [ "$status" -eq 0 ]
   [ "$(version)" = 0.2.0 ]
   [ "$(remote_log)" = "$(printf '%s\n' 'chore: bump to 0.2.0' 'feat(auth.ts): add authentication with JWT' initial)" ]
   grep -q 'export const sign' "$BATS_TEST_TMPDIR/codex-stdin"
   grep -A1 -x -- '--sandbox' "$BATS_TEST_TMPDIR/codex-args" | grep -qx read-only
-  ! grep -qx -- '--model' "$BATS_TEST_TMPDIR/codex-args"
+  grep -A1 -x -- '--model' "$BATS_TEST_TMPDIR/codex-args" | grep -qx gpt-6-luna
+  grep -A1 -x -- '-c' "$BATS_TEST_TMPDIR/codex-args" | grep -qx model_reasoning_effort=low
   jq -e '.required == ["type", "scope", "message"]' "$BATS_TEST_TMPDIR/codex-schema"
   [ ! -e "$BATS_TEST_TMPDIR/claude-stdin" ]
 }
 
-@test "gemini publishes a structured commit using the CLI default model" {
+@test "gemini publishes a structured commit using flash-lite" {
   stub_claude fix auth.ts "handle expired tokens"
   publish '\n' --provider gemini
   [ "$status" -eq 0 ]
@@ -314,7 +350,7 @@ version() {
   [ "$(remote_log)" = "$(printf '%s\n' 'chore: bump to 0.2.0' 'fix(auth.ts): handle expired tokens' initial)" ]
   grep -q 'export const sign' "$BATS_TEST_TMPDIR/gemini-stdin"
   grep -qx 'decision = "deny"' "$BATS_TEST_TMPDIR/gemini-policy"
-  ! grep -qx -- '--model' "$BATS_TEST_TMPDIR/gemini-args"
+  grep -A1 -x -- '--model' "$BATS_TEST_TMPDIR/gemini-args" | grep -qx flash-lite
   [ ! -e "$BATS_TEST_TMPDIR/claude-stdin" ]
 }
 
@@ -355,7 +391,7 @@ version() {
 }
 
 @test "rejects missing and empty provider or model values before calling a provider" {
-  for option in --provider --model -p -m; do
+  for option in --provider --model --bump -p -m; do
     publish '\n' "$option"
     [ "$status" -eq 1 ]
     [[ $output == *"requires a value"* ]]
@@ -365,7 +401,7 @@ version() {
     publish '\n' "$option" ''
     [ "$status" -eq 1 ]
   done
-  for option in --provider= --model=; do
+  for option in --provider= --model= --bump=; do
     publish '\n' "$option"
     [ "$status" -eq 1 ]
   done
@@ -486,14 +522,52 @@ version() {
   [ "$(git log --format=%s)" = initial ]
 }
 
-@test "rejects a version that is not X.Y.Z" {
-  for bad in 1.0.0-beta.1 1.08.0 01.0.0; do
-    sed -i.bak "s/\"version\": \"[^\"]*\"/\"version\": \"$bad\"/" package.json && rm package.json.bak
-    git commit -q -am "set $bad"
+@test "rejects a version that is not X.Y.Z or X.Y.Z-prerelease" {
+  for bad in 1.08.0 01.0.0 1.0.0- 1.0.0-beta..1 1.0.0-alpha.007; do
+    set_version "$bad"
     publish '\n'
-    [ "$status" -eq 1 ]
-    [[ $output == *"version '$bad' is not X.Y.Z"* ]]
+    [ "$status" -eq 1 ] || false
+    [[ $output == *"version '$bad' is not X.Y.Z or X.Y.Z-prerelease"* ]] || false
   done
+}
+
+@test "a prerelease version bumps its prerelease number by default" {
+  set_version 0.1.0-alpha.0
+  publish '\n'
+  [ "$status" -eq 0 ]
+  [[ $output == *"version: 0.1.0-alpha.0 => 0.1.0-alpha.1"* ]]
+  [[ $output == *"m to bump major"$'\n'"n to bump minor"$'\n'"p to bump patch"* ]]
+  [[ $output != *"r to bump prerelease"* ]]
+  [ "$(version)" = 0.1.0-alpha.1 ]
+  [ "$(git --git-dir="$BATS_TEST_TMPDIR/remote.git" rev-list -n1 v0.1.0-alpha.1)" = "$(git rev-parse HEAD)" ]
+}
+
+@test "the prerelease bump increments the last numeric identifier, or appends .0 without one" {
+  for pair in 1.0.0-alpha9:1.0.0-alpha9.0 1.0.0-alpha.1.beta:1.0.0-alpha.2.beta 1.0.0-beta-2:1.0.0-beta-2.0 1.0.0-rc.9:1.0.0-rc.10; do
+    set_version "${pair%%:*}"
+    publish '\e'
+    [[ $output == *"version: ${pair%%:*} => ${pair#*:}"$'\n'* ]] || false
+  done
+}
+
+@test "from a prerelease, minor and patch release its version and major moves to the next major" {
+  set_version 0.1.0-alpha.3
+  publish 'n\e'
+  [[ $output == *"version: 0.1.0-alpha.3 => 0.1.0"* ]]
+  publish 'p\e'
+  [[ $output == *"version: 0.1.0-alpha.3 => 0.1.0"* ]]
+  publish 'm\e'
+  [[ $output == *"version: 0.1.0-alpha.3 => 1.0.0"* ]]
+  publish 'mr\n'
+  [ "$status" -eq 0 ]
+  [ "$(version)" = 0.1.0-alpha.4 ]
+}
+
+@test "--bump prerelease rejects a version without a prerelease before calling the provider" {
+  publish '\n' --bump prerelease
+  [ "$status" -eq 1 ]
+  [[ $output == *"--bump prerelease needs a prerelease version"* ]]
+  [ ! -e "$BATS_TEST_TMPDIR/claude-stdin" ]
 }
 
 @test "refuses to bump when package.json has unstaged edits alongside staged changes" {

@@ -14,13 +14,18 @@ SCHEMA='{"type":"object","additionalProperties":false,"required":["type","scope"
 
 MAX_DIFF_CHARS=100000
 VERSION_RE='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+NUMERIC_ID_RE='(0|[1-9][0-9]*)'
+PRERELEASE_ID_RE="($NUMERIC_ID_RE|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+PRERELEASE_RE="-$PRERELEASE_ID_RE(\\.$PRERELEASE_ID_RE)*"
 
 index_before=
 tmp_dir=
 stage_all=0
+auto_approve=0
+level=
 provider=claude
 model=
-USAGE='usage: publi.sh [--stage] [--provider claude|codex|gemini] [--model MODEL]'
+USAGE='usage: publi.sh [--stage] [--yes] [--bump major|minor|patch|prerelease] [--provider claude|codex|gemini] [--model MODEL]'
 
 die() {
   printf 'publi.sh: %s\n' "$1" >&2
@@ -40,22 +45,53 @@ require_value() {
 }
 
 bump() {
-  local major minor patch
+  local release=${1%%-*} prerelease major minor patch identifiers i
   if [ -z "$1" ]; then
     echo 1.0.0
     return
   fi
-  IFS=. read -r major minor patch <<<"$1"
+  prerelease=${1#"$release"}
+  prerelease=${prerelease#-}
+  IFS=. read -r major minor patch <<<"$release"
   case $2 in
-    major) echo "$((major + 1)).0.0" ;;
-    minor) echo "$major.$((minor + 1)).0" ;;
-    patch) echo "$major.$minor.$((patch + 1))" ;;
+    major)
+      if [ -z "$prerelease" ] || [ "$minor.$patch" != 0.0 ]; then major=$((major + 1)); fi
+      echo "$major.0.0"
+      ;;
+    minor)
+      if [ -z "$prerelease" ] || [ "$patch" != 0 ]; then minor=$((minor + 1)); fi
+      echo "$major.$minor.0"
+      ;;
+    patch)
+      if [ -z "$prerelease" ]; then patch=$((patch + 1)); fi
+      echo "$major.$minor.$patch"
+      ;;
+    prerelease)
+      IFS=. read -ra identifiers <<<"$prerelease"
+      for ((i = ${#identifiers[@]} - 1; i >= 0; i--)); do
+        [[ ${identifiers[i]} =~ ^$NUMERIC_ID_RE$ ]] || continue
+        identifiers[i]=$((identifiers[i] + 1))
+        echo "$release-$(IFS=.; echo "${identifiers[*]}")"
+        return
+      done
+      echo "$release-$prerelease.0"
+      ;;
   esac
 }
 
 while [ "$#" -gt 0 ]; do
   case $1 in
     --stage) stage_all=1 ;;
+    --yes | -y) auto_approve=1 ;;
+    --bump)
+      require_value --bump "${2-}"
+      level=$2
+      shift
+      ;;
+    --bump=*)
+      level=${1#*=}
+      require_value --bump "$level"
+      ;;
     --provider | -p)
       require_value --provider "${2-}"
       provider=$2
@@ -77,8 +113,11 @@ while [ "$#" -gt 0 ]; do
     --help | -h)
       printf '%s\n\n%s\n' "$USAGE" \
         '  --stage          stage all changes (default when nothing is staged)
+  -y, --yes        approve the proposal without prompting
+  --bump           version level to propose (default: prerelease for a
+                   prerelease version such as 1.0.0-alpha.0, minor otherwise)
   -p, --provider   AI CLI to use (default: claude)
-  -m, --model      model override (default: haiku for claude, CLI default otherwise)
+  -m, --model      model override (default: haiku, gpt-6-luna, or flash-lite)
   -h, --help       show this help'
       exit 0
       ;;
@@ -92,17 +131,28 @@ case $provider in
   *) die "unsupported provider: $provider (choose claude, codex, or gemini)" ;;
 esac
 command -v "$provider" >/dev/null 2>&1 || die "$provider not found on PATH"
+case $level in
+  '' | major | minor | patch | prerelease) ;;
+  *) die "unsupported bump: $level (choose major, minor, patch, or prerelease)" ;;
+esac
 
 has_package=0
 if [ -f package.json ]; then
   has_package=1
   current=$(jq -r '.version // empty' package.json)
-  [[ $current =~ ^$VERSION_RE$ ]] || die "package.json version '$current' is not X.Y.Z"
+  [[ $current =~ ^$VERSION_RE($PRERELEASE_RE)?$ ]] || die "package.json version '$current' is not X.Y.Z or X.Y.Z-prerelease"
 else
   tags=$(git tag --list 'v*' --sort=-v:refname) || die "could not list tags"
   current=$(grep -Em1 "^v$VERSION_RE\$" <<<"$tags" || true)
   current=${current#v}
 fi
+
+case $current in
+  *-*) level=${level:-prerelease} ;;
+  *) level=${level:-minor} ;;
+esac
+[ "$level" != prerelease ] || [[ $current == *-* ]] \
+  || die "--bump prerelease needs a prerelease version such as 1.0.0-alpha.0, and the version is '$current'"
 
 branch=$(git symbolic-ref -q --short HEAD) || die "HEAD is detached"
 remote=$(git config "branch.$branch.remote") && upstream=$(git config "branch.$branch.merge") \
@@ -125,19 +175,17 @@ $diff"
 fi
 
 tmp_dir=$(mktemp -d) || die "could not create temporary directory"
-set --
-if [ -n "$model" ]; then set -- --model "$model"; fi
 
 case $provider in
   claude)
-    response=$(printf '%s\n' "$diff" | claude --safe-mode -p "$PROMPT" --model "${model:-haiku}" --tools "" \
+    response=$(printf '%s\n' "$diff" | claude --safe-mode -p "$PROMPT" --model "${model:-haiku}" --effort low --tools "" \
       --output-format json --json-schema "$SCHEMA") || die "claude failed"
     response=$(jq -ce 'select(.is_error != true) | .structured_output // empty' <<<"$response") \
       || die "claude returned no commit message"
     ;;
   codex)
     printf '%s\n' "$SCHEMA" >"$tmp_dir/schema.json" || die "could not write output schema"
-    printf '%s\n' "$diff" | codex exec "$@" --sandbox read-only \
+    printf '%s\n' "$diff" | codex exec --model "${model:-gpt-6-luna}" -c model_reasoning_effort=low --sandbox read-only \
       --output-schema "$tmp_dir/schema.json" --output-last-message "$tmp_dir/response.json" \
       "$PROMPT" >/dev/null || die "codex failed"
     response=$(cat "$tmp_dir/response.json") || die "codex returned no commit message"
@@ -147,7 +195,7 @@ case $provider in
       >"$tmp_dir/policy.toml" || die "could not write tool policy"
     response=$(printf '%s\n' "$diff" | gemini -p "$PROMPT
 Return only JSON matching this schema, without markdown fences or other text:
-$SCHEMA" "$@" --output-format json --policy "$tmp_dir/policy.toml") || die "gemini failed"
+$SCHEMA" --model "${model:-flash-lite}" --output-format json --policy "$tmp_dir/policy.toml") || die "gemini failed"
     response=$(jq -ce 'select(.error == null) | .response | fromjson' <<<"$response") \
       || die "gemini returned no commit message"
     ;;
@@ -166,21 +214,26 @@ scope=$(jq -r '.scope' <<<"$response")
 message=$(jq -r '.message' <<<"$response")
 
 commit_msg="$type${scope:+($scope)}: $message"
-level=minor
 
 printf '\n%s\n' "$(git diff --cached --stat)"
 while :; do
   next=$(bump "$current" "$level")
-  printf '\ncommit: %s\nversion: %s\n\nenter to approve\nesc to cancel\n' "$commit_msg" "${current:+$current => }$next"
+  printf '\ncommit: %s\nversion: %s\n' "$commit_msg" "${current:+$current => }$next"
+  [ "$auto_approve" = 0 ] || break
+  printf '\nenter to approve\nesc to cancel\n'
   if [ -n "$current" ]; then
     [ "$level" = major ] || printf 'm to bump major\n'
+    [ "$level" = minor ] || printf 'n to bump minor\n'
     [ "$level" = patch ] || printf 'p to bump patch\n'
+    [ "$level" = prerelease ] || [[ $current != *-* ]] || printf 'r to bump prerelease\n'
   fi
   IFS= read -rsn1 key || key=$'\e'
   case $key in
     '') break ;;
     m | M) level=major ;;
+    n | N) level=minor ;;
     p | P) level=patch ;;
+    r | R) [[ $current != *-* ]] || level=prerelease ;;
     $'\e') die "cancelled" ;;
   esac
 done
